@@ -55,7 +55,9 @@ local BOOM_SMOKE_FX = { "generic_smoke", "smokegrenade", "smoke_trail" }
 local ANCHOR_MODEL = "models/hunter/blocks/cube025x025x025.mdl"
 local IMPACT_SMOKE_MAT = "particle/particle_smokegrenade"
 local IMPACT_FLAME_MAT = "sprites/flamelet1"
-local OVERHEAD_CAMERA_HEIGHT = 1400
+local OVERHEAD_CAMERA_HEIGHT = 1400 -- Default height in Source units; wire CameraHeight overrides it.
+local OVERHEAD_CAMERA_MIN_HEIGHT = 200
+local OVERHEAD_CAMERA_MAX_HEIGHT = 10000
 local OVERHEAD_CAMERA_SMOOTHING = 8
 local DAMAGE_LIMIT = 10000
 local RADIUS_LIMIT = 10000
@@ -64,8 +66,8 @@ local RADIUS_LIMIT = 10000
 if SERVER then
     -- Elevation remains as a legacy Wire input; the chip's orientation now controls the aim.
     wire.adjustInputs(
-        {"Fire","Elevation","Speed","Damage","Radius","Cooldown"},
-        {"number","number","number","number","number","number"}
+        {"Fire","Elevation","Speed","Damage","Radius","Cooldown","CameraHeight"},
+        {"number","number","number","number","number","number","number"}
     )
     local shells, shotId, lastFire = {}, 0, nil
     local lastThink = timer.curtime()
@@ -94,6 +96,7 @@ if SERVER then
     syncOwnerHud()
 
     -- Wire Cooldown is measured in seconds; 0 keeps FIRE_DELAY and other values clamp to 0.1-60.
+    -- CameraHeight is in Source units: 0 keeps the default; nonzero values clamp to 200-10000.
     -- Connect Wire inputs Damage and Radius to customize the blast; 0 keeps the defaults above.
     local function getDamage()
         local value = wire.ports.Damage
@@ -109,6 +112,12 @@ if SERVER then
         local value = wire.ports.Cooldown
         if value <= 0 then return FIRE_DELAY end
         return math.max(MIN_COOLDOWN, math.min(value, MAX_COOLDOWN))
+    end
+    local function getCameraHeight()
+        local value = wire.ports.CameraHeight or 0
+        if value ~= value or value <= 0 then return OVERHEAD_CAMERA_HEIGHT end
+        return math.floor(math.max(OVERHEAD_CAMERA_MIN_HEIGHT,
+            math.min(value, OVERHEAD_CAMERA_MAX_HEIGHT)))
     end
 
     --  :    
@@ -283,7 +292,7 @@ if SERVER then
 
         -- Predict on the server for the owner's trajectory and overhead preview.
         local ow = owner()
-        if ow and ow:isValid() and t - lastPredict > PREDICT_RATE then
+        if ow and ow:isValid() and ow:inVehicle() and t - lastPredict > PREDICT_RATE then
             lastPredict = t
             local pos, dir, speed = fireParams()
             local points, impactConfirmed = predictTrajectory(pos, dir, speed)
@@ -295,6 +304,7 @@ if SERVER then
                 net.writeVector(point)
             end
             net.writeVector(overheadFocus)
+            net.writeUInt(getCameraHeight(), 14)
             -- Trajectory data is private HUD state; never broadcast it to every client.
             net.send(ow)
         end
@@ -580,6 +590,8 @@ if CLIENT then
     local nextResourceTry = 0
     local overheadNextRender = 0
     local overheadCameraPosition, overheadCameraLastTime
+    local overheadCameraHeight = OVERHEAD_CAMERA_HEIGHT
+    local renderingOverheadView = false
     local overheadRenderFailed = false
 
     local function isChipOwnerClient()
@@ -678,14 +690,18 @@ if CLIENT then
             points[i] = net.readVector()
         end
         local focus = net.readVector()
+        local height = net.readUInt(14)
         if count >= 2 and isOwnerClient() then
             trajectory = points
             predictPos = points[count]
             overheadFocus = focus
+            overheadCameraHeight = math.max(OVERHEAD_CAMERA_MIN_HEIGHT,
+                math.min(height, OVERHEAD_CAMERA_MAX_HEIGHT))
         else
             trajectory = nil
             predictPos = nil
             overheadFocus = nil
+            overheadCameraHeight = OVERHEAD_CAMERA_HEIGHT
         end
     end)
 
@@ -707,7 +723,7 @@ if CLIENT then
         if now < overheadNextRender or render.renderViewsLeft() <= 0 then return end
         overheadNextRender = now + OVERHEAD_RENDER_RATE
 
-        local target = overheadFocus + Vector(0, 0, OVERHEAD_CAMERA_HEIGHT)
+        local target = overheadFocus + Vector(0, 0, overheadCameraHeight)
         if not overheadCameraPosition then
             overheadCameraPosition = target
         else
@@ -722,6 +738,7 @@ if CLIENT then
             overheadRenderFailed = true
             return
         end
+        renderingOverheadView = true
         local rendered = pcall(render.renderView, {
             origin = overheadCameraPosition,
             angles = Angle(90, 0, 0),
@@ -735,8 +752,47 @@ if CLIENT then
             drawviewer = false,
             drawmonitors = false,
         })
+        renderingOverheadView = false
         pcall(render.selectRenderTarget)
         overheadRenderFailed = not rendered
+    end)
+
+    -- Draw these annotations only during this chip's nested overhead render, never on the main view.
+    hook.add("PostDrawTranslucentRenderables", "arty_overhead_guides", function(_, skybox)
+        if not renderingOverheadView or not render.isInRenderView() or skybox then return end
+        if not isOwnerClient() or not overheadViewRequested()
+            or not overheadFocus or not trajectory or #trajectory < 2 then return end
+
+        render.setColor(Color(255, 184, 64, 255))
+        for i = 1, #trajectory - 1 do
+            render.draw3DLine(trajectory[i], trajectory[i + 1], false)
+        end
+
+        local markerZ = overheadFocus.z + 8
+        local markerRadius = math.max(18, math.min(overheadCameraHeight * 0.015, 140))
+        local markerSteps = 24
+        local previous
+        render.setColor(Color(255, 58, 48, 255))
+        for i = 0, markerSteps do
+            local angle = i * math.pi * 2 / markerSteps
+            local point = Vector(
+                overheadFocus.x + math.cos(angle) * markerRadius,
+                overheadFocus.y + math.sin(angle) * markerRadius,
+                markerZ
+            )
+            if previous then render.draw3DLine(previous, point, false) end
+            previous = point
+        end
+
+        local arm = math.max(8, math.min(overheadCameraHeight * 0.007, 60))
+        render.draw3DLine(
+            Vector(overheadFocus.x - arm, overheadFocus.y, markerZ),
+            Vector(overheadFocus.x + arm, overheadFocus.y, markerZ), false
+        )
+        render.draw3DLine(
+            Vector(overheadFocus.x, overheadFocus.y - arm, markerZ),
+            Vector(overheadFocus.x, overheadFocus.y + arm, markerZ), false
+        )
     end)
 
     -- Screen-space trajectory and the overhead preview are visible only to the seated chip owner.
