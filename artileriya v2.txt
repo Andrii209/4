@@ -24,9 +24,12 @@ local RADIUS = 600
 local DAMAGE_DEBUG = false
 
 -- ####################   (   ) ####################
-local MARKER_MODEL = "models/hunter/tubes/tube2x2x025.mdl"
-local MARKER_COLOR = Color(0, 255, 0, 150)
-local PREDICT_RATE = 0.3   -- Keep the impact camera responsive without over-tracing the arc.
+local OVERHEAD_RENDER_TARGET = "arty_overhead_view"
+local OVERHEAD_RENDER_RESOLUTION = 512
+local OVERHEAD_RENDER_RATE = 0.25 -- Refresh the small preview four times per second.
+local OVERHEAD_VIEW_SIZE = 360
+local OVERHEAD_VIEW_MARGIN = 20
+local PREDICT_RATE = 0.3 -- Keep the owner-only trajectory preview responsive without over-tracing.
 
 -- =====================  =====================
 local MODEL      = "models/props_junk/propane_tank001a.mdl"
@@ -52,8 +55,8 @@ local BOOM_SMOKE_FX = { "generic_smoke", "smokegrenade", "smoke_trail" }
 local ANCHOR_MODEL = "models/hunter/blocks/cube025x025x025.mdl"
 local IMPACT_SMOKE_MAT = "particle/particle_smokegrenade"
 local IMPACT_FLAME_MAT = "sprites/flamelet1"
-local IMPACT_CAMERA_HEIGHT = 1400
-local IMPACT_CAMERA_SMOOTHING = 8
+local OVERHEAD_CAMERA_HEIGHT = 1400
+local OVERHEAD_CAMERA_SMOOTHING = 8
 local DAMAGE_LIMIT = 10000
 local RADIUS_LIMIT = 10000
 
@@ -68,53 +71,16 @@ if SERVER then
     local lastThink = timer.curtime()
     local lastPredict = 0
 
-    -- Drive the impact camera from the server through a networked, invisible view entity.
-    -- This avoids relying on a client CalcView hook for server-run chips.
-    local impactCameraHolo, impactCameraPosition, impactCameraLastTime
-    local impactCameraRequested, impactCameraViewActive = false, false
-    local impactCameraLastAck = false
-    local nextCameraEntityUpdate = 0
-    local impactCameraFocus = chip():getPos()
-    local ownerHudWarning, impactCameraWarning
-
-    local function sendImpactCameraState(ply, active)
-        if not ply or not ply:isValid() or active == impactCameraLastAck then return end
-        local ok = pcall(function()
-            net.start("arty_camera_state")
-            net.writeBool(active)
-            net.send(ply)
-        end)
-        if ok then impactCameraLastAck = active end
-    end
-
-    local function clearImpactCamera(notifyOwner)
-        local wasActive = impactCameraRequested or impactCameraViewActive
-        impactCameraRequested = false
-
-        local ow = owner()
-        if impactCameraViewActive and ow and ow:isValid() and ow:isPlayer() then
-            local viewOK, currentView = pcall(function() return ow:getViewEntity() end)
-            if not viewOK or currentView == impactCameraHolo then
-                pcall(function() ow:setViewEntity(nil) end)
-            end
-        end
-        impactCameraViewActive = false
-        impactCameraPosition = nil
-        impactCameraLastTime = nil
-        nextCameraEntityUpdate = 0
-
-        if notifyOwner and wasActive then sendImpactCameraState(ow, false) end
-    end
+    -- Keep the owner's HUD linked only while they are seated. The client renders
+    -- the low-rate overhead preview locally; no server view entity is required.
+    local overheadFocus = chip():getPos()
+    local ownerHudWarning
 
     local function syncOwnerHud()
         local ow = owner()
-        if not ow or not ow:isValid() or not ow:isPlayer() then
-            clearImpactCamera(true)
-            return
-        end
+        if not ow or not ow:isValid() or not ow:isPlayer() then return end
 
         local shouldEnable = ow:inVehicle()
-        if not shouldEnable then clearImpactCamera(true) end
         if ow:isHUDActive() == shouldEnable then return end
 
         local ok, err = pcall(enableHud, ow, shouldEnable)
@@ -122,7 +88,7 @@ if SERVER then
             ownerHudWarning = false
         elseif not ownerHudWarning then
             ownerHudWarning = true
-            print("M777: couldn't sync the owner-only HUD with the seat state: " .. tostring(err))
+            printConsole("M777: couldn't sync the owner-only HUD with the seat state: " .. tostring(err))
         end
     end
     syncOwnerHud()
@@ -196,103 +162,6 @@ if SERVER then
         return pos
     end
 
-    local function ensureImpactCameraHolo()
-        if impactCameraHolo and impactCameraHolo:isValid() then return true end
-
-        local ok, holo = pcall(hologram.create,
-            impactCameraFocus, Angle(90, 0, 0), ANCHOR_MODEL)
-        if not ok or not holo or not holo:isValid() then
-            return false, ok and "camera hologram could not be created" or holo
-        end
-
-        impactCameraHolo = holo
-        pcall(function() impactCameraHolo:setColor(Color(255, 255, 255, 0)) end)
-        return true
-    end
-
-    local function updateImpactCamera()
-        if not impactCameraRequested then return end
-
-        local ow = owner()
-        if not ow or not ow:isValid() or not ow:isPlayer() or not ow:inVehicle() then
-            clearImpactCamera(true)
-            return
-        end
-        if not ow:isHUDActive() then return end
-
-        local holoOK, holoError = ensureImpactCameraHolo()
-        if not holoOK then
-            if not impactCameraWarning then
-                impactCameraWarning = true
-                print("M777: couldn't create the server impact camera: " .. tostring(holoError))
-            end
-            return
-        end
-
-        local now = timer.curtime()
-        local target = impactCameraFocus + Vector(0, 0, IMPACT_CAMERA_HEIGHT)
-        if not impactCameraPosition then
-            impactCameraPosition = target
-        else
-            local dt = math.min(math.max(now - (impactCameraLastTime or now), 0), 0.1)
-            local blend = 1 - math.exp(-IMPACT_CAMERA_SMOOTHING * dt)
-            impactCameraPosition = impactCameraPosition + (target - impactCameraPosition) * blend
-        end
-        impactCameraLastTime = now
-
-        if now >= nextCameraEntityUpdate then
-            local cameraAngle = (impactCameraFocus - impactCameraPosition):getAngle()
-            local moved, moveError = pcall(function()
-                impactCameraHolo:setPos(impactCameraPosition)
-                impactCameraHolo:setAngles(cameraAngle)
-            end)
-            if not moved then
-                if not impactCameraWarning then
-                    impactCameraWarning = true
-                    print("M777: couldn't move the server impact camera: " .. tostring(moveError))
-                end
-                return
-            end
-            nextCameraEntityUpdate = now + 0.05
-        end
-
-        local viewOK, currentView = pcall(function() return ow:getViewEntity() end)
-        if not impactCameraViewActive or not viewOK or currentView ~= impactCameraHolo then
-            local setOK, setError = pcall(function() ow:setViewEntity(impactCameraHolo) end)
-            if not setOK then
-                if not impactCameraWarning then
-                    impactCameraWarning = true
-                    print("M777: couldn't activate the server impact camera: " .. tostring(setError))
-                end
-                sendImpactCameraState(ow, false)
-                return
-            end
-            impactCameraViewActive = true
-            impactCameraWarning = false
-            sendImpactCameraState(ow, true)
-        end
-    end
-
-    net.receive("arty_camera", function(_, sender)
-        local requested = net.readBool()
-        local ow = owner()
-        if not ow or not ow:isValid() or sender ~= ow then return end
-
-        if requested and ow:inVehicle() then
-            impactCameraRequested = true
-        else
-            clearImpactCamera(true)
-        end
-    end)
-
-    hook.add("removed", "arty_impact_camera_cleanup", function()
-        clearImpactCamera(false)
-        if impactCameraHolo and impactCameraHolo:isValid() then
-            impactCameraHolo:remove()
-        end
-        impactCameraHolo = nil
-    end)
-
     local damageWarnings = {}
     local BLAST_QUERY_PADDING = 512
     local GAME_BLAST_RADIUS_LIMIT = 1500
@@ -302,7 +171,7 @@ if SERVER then
         local permissionHint = permissionName
             and " Configure the server's Starfall " .. permissionName .. " permission for this damage path."
             or ""
-        print("M777: blast damage failed for " .. className .. ": " .. tostring(message) .. permissionHint)
+        printConsole("M777: blast damage failed for " .. className .. ": " .. tostring(message) .. permissionHint)
     end
 
     local function applyTargetDamage(pos, radius, damage, useEntityDamage)
@@ -412,24 +281,24 @@ if SERVER then
         local dt = math.min(t - lastThink, 0.1)
         lastThink = t
 
-        -- Predict on the server for both the owner HUD and the server-controlled camera.
+        -- Predict on the server for the owner's trajectory and overhead preview.
         local ow = owner()
         if ow and ow:isValid() and t - lastPredict > PREDICT_RATE then
             lastPredict = t
             local pos, dir, speed = fireParams()
             local points, impactConfirmed = predictTrajectory(pos, dir, speed)
             local predictedEnd = points[#points]
-            impactCameraFocus = impactConfirmed and predictedEnd or resolveCameraFocus(predictedEnd)
+            overheadFocus = impactConfirmed and predictedEnd or resolveCameraFocus(predictedEnd)
             net.start("arty_predict")
             net.writeUInt(#points, 7)
             for _, point in ipairs(points) do
                 net.writeVector(point)
             end
+            net.writeVector(overheadFocus)
             -- Trajectory data is private HUD state; never broadcast it to every client.
             net.send(ow)
         end
 
-        updateImpactCamera()
         if dt <= 0 then return end
         for _, s in pairs(shells) do
             s.vel = s.vel - Vector(0, 0, GRAVITY * dt)
@@ -452,7 +321,6 @@ if SERVER then
         fire()
         return ""
     end)
-    print("M777: Fire / !fire | Wire Cooldown: seconds (0 = 1.5, range 0.1-60); Damage/Radius: 0 = defaults")
 end
 
 -- =====================  =====================
@@ -608,10 +476,10 @@ if CLIENT then
                     snd:setVolume(vol)
                     p.chans[#p.chans + 1] = snd
                 else
-                    print("   (" .. key .. "): " .. tostring(e))
+                    printConsole("   (" .. key .. "): " .. tostring(e))
                 end
             end)
-            if not ok then print("bass (" .. key .. "): " .. tostring(err)) end
+            if not ok then printConsole("bass (" .. key .. "): " .. tostring(err)) end
         end
     end
     initPool("shot_near", SOUND_SHOT,     400, NEAR_DIST, true, 1)
@@ -703,10 +571,17 @@ if CLIENT then
         end)
     end
 
-    -- ===== Impact camera: hold G to replace the normal view with a top-down view. =====
-    local trajectory, predictPos, marker
+    -- ===== Hold G for an owner-only, low-rate overhead impact preview. =====
+    local trajectory, predictPos, overheadFocus
     local permissionSetup, cameraPromptSent, lastPermissionTry = false, false, 0
     local cameraHudMissing = false
+    local overheadMaterial
+    local overheadResourcesReady = false
+    local nextResourceTry = 0
+    local overheadNextRender = 0
+    local overheadCameraPosition, overheadCameraLastTime
+    local overheadRenderFailed = false
+
     local function isChipOwnerClient()
         local lp = player()
         local chipOwner = owner()
@@ -716,18 +591,22 @@ if CLIENT then
         local lp = player()
         return isChipOwnerClient() and lp:inVehicle()
     end
-    local function setupImpactCameraRequest()
+    local function setupOverheadViewRequest()
         if permissionSetup or not isOwnerClient() then return end
         local ok = pcall(setupPermissionRequest,
-            { "input", "particle.create", "material.load", "particleEffect.attach" },
-            "Hold G for the server-controlled impact view and allow the muzzle and impact particles.", true
+            { "render.renderscene", "render.renderView", "input", "material.create", "particle.create", "material.load", "particleEffect.attach" },
+            "Hold G for an owner-only overhead impact preview. Allow render-view, input, and material creation; particle permissions are for firing effects.", true
         )
         if ok then permissionSetup = true end
     end
-    setupImpactCameraRequest()
+    setupOverheadViewRequest()
 
-    local function hasImpactCameraPermission()
-        return permissionSetup and isOwnerClient() and hasPermission("input")
+    local function hasOverheadViewPermission()
+        return permissionSetup and isOwnerClient()
+            and hasPermission("render.renderscene")
+            and hasPermission("render.renderView")
+            and hasPermission("material.create")
+            and hasPermission("input")
     end
     local function hasImpactFxPermissions()
         return hasPermission("particle.create")
@@ -735,38 +614,45 @@ if CLIENT then
             and hasPermission("material.load", IMPACT_FLAME_MAT)
     end
 
-    local function impactCameraRequested()
-        if not hasImpactCameraPermission() or not predictPos then return false end
+    local function ensureOverheadResources()
+        if overheadResourcesReady then return true end
+        if not isOwnerClient() then return false end
+
+        local now = timer.realtime()
+        if now < nextResourceTry then return false end
+        nextResourceTry = now + 1
+
+        local ok = pcall(function()
+            if not render.renderTargetExists(OVERHEAD_RENDER_TARGET) then
+                render.createRenderTarget(OVERHEAD_RENDER_TARGET)
+            end
+            local mat = material.create("gmodscreenspace")
+            mat:setTextureRenderTarget("$basetexture", OVERHEAD_RENDER_TARGET)
+            overheadMaterial = mat
+        end)
+        overheadResourcesReady = ok and overheadMaterial ~= nil
+        return overheadResourcesReady
+    end
+
+    local function overheadViewRequested()
+        if not hasOverheadViewPermission() or not predictPos or not overheadFocus then return false end
         local ok, down = pcall(input.isKeyDown, KEY.G)
         return ok and down == true
     end
+    local function overheadViewHeld()
+        return overheadViewRequested()
+    end
 
-    local impactCameraActive = false
-    local lastCameraRequest
-    net.receive("arty_camera_state", function()
-        impactCameraActive = net.readBool()
-        if not isOwnerClient() then impactCameraActive = false end
-    end)
-
-    hook.add("think", "arty_impact_camera_permission", function()
-        if not isChipOwnerClient() then
-            impactCameraActive = false
-            lastCameraRequest = nil
+    hook.add("think", "arty_overhead_setup", function()
+        if not isOwnerClient() then
+            cameraHudMissing = false
             return
         end
 
-        setupImpactCameraRequest()
-        local requested = isOwnerClient() and impactCameraRequested() or false
-        if requested ~= lastCameraRequest then
-            local ok = pcall(function()
-                net.start("arty_camera")
-                net.writeBool(requested)
-                net.send()
-            end)
-            if ok then lastCameraRequest = requested end
-        end
+        setupOverheadViewRequest()
+        ensureOverheadResources()
+        if cameraPromptSent or (hasOverheadViewPermission() and hasImpactFxPermissions()) then return end
 
-        if cameraPromptSent or (hasImpactCameraPermission() and hasImpactFxPermissions()) then return end
         local now = timer.realtime()
         if now - lastPermissionTry < 1 then return end
         lastPermissionTry = now
@@ -785,72 +671,93 @@ if CLIENT then
         if ok and down then return true end
     end)
 
-    local function impactCameraHeld()
-        return impactCameraActive and isOwnerClient() and predictPos ~= nil
-    end
-
-    local function updateMarker()
-        local ownerActive = isOwnerClient()
-        if not ownerActive then
-            trajectory = nil
-            predictPos = nil
-        end
-
-        if predictPos and ownerActive then
-            local markerPos = predictPos
-            if not marker or not marker:isValid() then
-                -- This is a clientside hologram and is created only for the chip owner.
-                marker = hologram.create(markerPos, Angle(0,0,0), MARKER_MODEL)
-                if marker then marker:setColor(MARKER_COLOR) end
-            end
-            if marker and marker:isValid() then marker:setPos(markerPos + Vector(0,0,2)) end
-        else
-            if marker and marker:isValid() then marker:remove() end
-            marker = nil
-        end
-    end
     net.receive("arty_predict", function()
         local count = net.readUInt(7)
         local points = {}
         for i = 1, count do
             points[i] = net.readVector()
         end
+        local focus = net.readVector()
         if count >= 2 and isOwnerClient() then
             trajectory = points
             predictPos = points[count]
+            overheadFocus = focus
         else
             trajectory = nil
             predictPos = nil
+            overheadFocus = nil
         end
-        updateMarker()
-    end)
-    local nextMarkerUpdate = 0
-    hook.add("think", "arty_marker", function()
-        local now = timer.realtime()
-        if now < nextMarkerUpdate then return end
-        local cameraActive = impactCameraHeld()
-        nextMarkerUpdate = now + (cameraActive and 0.05 or PREDICT_RATE)
-        updateMarker()
     end)
 
-    -- Screen-space trajectory, impact marker, and crosshair are rendered only on the chip owner's client.
+    hook.add("renderscene", "arty_overhead_view", function()
+        if render.isInRenderView() then return end
+        if not isOwnerClient() or not overheadViewRequested() then
+            overheadCameraPosition = nil
+            overheadCameraLastTime = nil
+            overheadNextRender = 0
+            overheadRenderFailed = false
+            return
+        end
+        if not ensureOverheadResources() then
+            overheadRenderFailed = true
+            return
+        end
+
+        local now = timer.realtime()
+        if now < overheadNextRender or render.renderViewsLeft() <= 0 then return end
+        overheadNextRender = now + OVERHEAD_RENDER_RATE
+
+        local target = overheadFocus + Vector(0, 0, OVERHEAD_CAMERA_HEIGHT)
+        if not overheadCameraPosition then
+            overheadCameraPosition = target
+        else
+            local dt = math.min(math.max(now - (overheadCameraLastTime or now), 0), 0.25)
+            local blend = 1 - math.exp(-OVERHEAD_CAMERA_SMOOTHING * dt)
+            overheadCameraPosition = overheadCameraPosition + (target - overheadCameraPosition) * blend
+        end
+        overheadCameraLastTime = now
+
+        local selected = pcall(render.selectRenderTarget, OVERHEAD_RENDER_TARGET)
+        if not selected then
+            overheadRenderFailed = true
+            return
+        end
+        local rendered = pcall(render.renderView, {
+            origin = overheadCameraPosition,
+            angles = Angle(90, 0, 0),
+            fov = 70,
+            aspectratio = 1,
+            x = 0,
+            y = 0,
+            w = OVERHEAD_RENDER_RESOLUTION,
+            h = OVERHEAD_RENDER_RESOLUTION,
+            drawviewmodel = false,
+            drawviewer = false,
+            drawmonitors = false,
+        })
+        pcall(render.selectRenderTarget)
+        overheadRenderFailed = not rendered
+    end)
+
+    -- Screen-space trajectory and the overhead preview are visible only to the seated chip owner.
     hook.add("drawhud", "arty_hud", function()
         if not isOwnerClient() then return end
         pcall(function()
             local screenW, screenH = render.getGameResolution()
-            local cameraActive = impactCameraHeld()
-            local cameraRequested = impactCameraRequested()
-            local status = "HOLD G: IMPACT VIEW"
-            if cameraActive then
-                status = "IMPACT VIEW - RELEASE G"
-            elseif cameraRequested then
-                status = "WAITING FOR SERVER CAMERA"
-            elseif cameraHudMissing then
+            local cameraActive = overheadViewHeld()
+            local status = "HOLD G: OVERHEAD PREVIEW"
+            if cameraHudMissing then
                 status = "CONNECT STARFALL HUD"
-            elseif not hasImpactCameraPermission() then
-                status = "ALLOW INPUT PERMISSION"
+            elseif not hasOverheadViewPermission() then
+                status = "ALLOW INPUT/RENDER/MATERIAL"
             elseif not predictPos then
                 status = "WAITING FOR AIM"
+            elseif cameraActive and overheadRenderFailed then
+                status = "OVERHEAD PREVIEW UNAVAILABLE"
+            elseif cameraActive and not overheadResourcesReady then
+                status = "PREPARING OVERHEAD VIEW"
+            elseif cameraActive then
+                status = "OVERHEAD PREVIEW"
             end
             render.setColor(Color(238, 244, 250, 255))
             render.drawSimpleText(screenW - 18, 18, status, 2, 0)
@@ -861,31 +768,24 @@ if CLIENT then
             local rangeMeters = math.floor(math.sqrt(dx * dx + dy * dy) / 52.5)
             render.drawSimpleText(screenW - 18, 38, "RANGE " .. rangeMeters .. " m", 2, 0)
 
-            if cameraActive then
-                local centerX, centerY = screenW * 0.5, screenH * 0.5
-                render.setColor(Color(255, 58, 48, 255))
-                render.drawLine(centerX - 12, centerY, centerX + 12, centerY)
-                render.drawLine(centerX, centerY - 12, centerX, centerY + 12)
-                render.drawCircle(centerX, centerY, 7)
-                return
-            end
-
-            render.setColor(Color(255,190,70,220))
-            for i = 1, #trajectory - 1 do
-                local a = trajectory[i]:toScreen()
-                local b = trajectory[i + 1]:toScreen()
-                if a and b and a.visible and b.visible then
-                    render.drawLine(a.x, a.y, b.x, b.y)
+            if not cameraActive then
+                render.setColor(Color(255, 190, 70, 220))
+                for i = 1, #trajectory - 1 do
+                    local a = trajectory[i]:toScreen()
+                    local b = trajectory[i + 1]:toScreen()
+                    if a and b and a.visible and b.visible then
+                        render.drawLine(a.x, a.y, b.x, b.y)
+                    end
                 end
-            end
-
-            local scr = predictPos:toScreen()
-            if scr and scr.visible then
-                render.setColor(Color(0,255,0,220))
-                render.drawRect(scr.x-14, scr.y-2, 28, 4)
-                render.drawRect(scr.x-2, scr.y-14, 4, 28)
-                local m = math.floor((player():getPos()-predictPos):getLength() / 52.5)
-                render.drawSimpleText(scr.x+16, scr.y-8, m .. " m", 0, 0)
+            elseif overheadResourcesReady and not overheadRenderFailed and overheadMaterial then
+                local viewSize = math.min(OVERHEAD_VIEW_SIZE, screenW * 0.4, screenH * 0.5)
+                local x = screenW - viewSize - OVERHEAD_VIEW_MARGIN
+                local y = screenH - viewSize - OVERHEAD_VIEW_MARGIN
+                render.setColor(Color(8, 12, 18, 230))
+                render.drawRect(x - 3, y - 3, viewSize + 6, viewSize + 6)
+                render.setMaterial(overheadMaterial)
+                render.setColor(Color(255, 255, 255, 255))
+                render.drawTexturedRectUV(x, y, viewSize, viewSize, 0, 0, 0.5, 0.5)
             end
         end)
     end)
